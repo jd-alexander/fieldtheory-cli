@@ -4,8 +4,8 @@ import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'nod
 import { execFileSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
-import { acquireSyncLock, archiveSyncMain, availableRequestBudget, backlogCounts, overnightPolicy, recentFolderBookmarks, renderBatchPreview } from '../src/archive-sync.js';
-import { HttpSafetyStopError } from '../src/http-safety.js';
+import { acquireSyncLock, archiveSyncMain, availableRequestBudget, backlogCounts, backlogPolicy, overnightPolicy, recentFolderBookmarks, renderBatchPreview } from '../src/archive-sync.js';
+import { controlledFetch, HttpSafetyStopError, resetHttpSafetyForTests } from '../src/http-safety.js';
 import { selectThreadBackfill, threadCoverageReport, threadCoverageLabel } from '../src/thread-coverage.js';
 import type { BookmarkRecord } from '../src/types.js';
 
@@ -124,6 +124,17 @@ test('overnight policy retains run spacing, auth holds and saved rate-floor rese
     'x-rate-limit-remaining': '199', 'x-rate-limit-reset': String((at + 60_000) / 1000),
   } }], at).reason!, /saved rate-limit reset/);
   assert.equal(overnightPolicy([{ ts: '2026-10-30T07:00:00Z', responseHeaders: { 'x-rate-limit-remaining': '199' } }], at).reason, undefined);
+});
+
+test('manual saved-queue catch-up keeps conservative limits outside overnight hours', () => {
+  const now = Date.parse('2026-11-27T20:00:00Z');
+  const entries = Array.from({ length: 239 }, () => ({ ts: '2026-11-27T06:00:00Z', status: 200 }));
+  const policy = backlogPolicy(entries, now);
+  assert.equal(policy.availableRequests, 1); assert.equal(policy.minDelayMs, 10_000);
+  assert.equal(policy.rateLimitFloor, 200); assert.equal(policy.hourlyBudget, 120);
+  assert.equal(policy.reason, undefined);
+  entries.push({ ts: '2026-11-27T19:59:00Z', status: 200 });
+  assert.match(backlogPolicy(entries, now).reason!, /daily request allowance/);
 });
 
 test('a second sync cannot acquire the same archive lock', () => {
@@ -669,6 +680,79 @@ test('empty backlog-only never expands the full archive or fetches a folder inve
     assert.equal(summary.paused, null);
     assert.equal(process.exitCode, 0);
   });
+});
+
+test('interrupted thread batches rotate to the back and retire durably completed IDs', async () => {
+  await withArchive(async (directory, write) => {
+    const ids = Array.from({ length: 11 }, (_, i) => String(i));
+    const rows = ids.map(record); write(rows);
+    const statePath = path.join(directory, 'logs/archive-sync-state.json');
+    mkdirSync(path.dirname(statePath));
+    writeFileSync(statePath, JSON.stringify({ nextBacklogStage: 'threads', pending: { threads: ids } }));
+    execFileSync('git', ['-C', directory, 'add', '-A']); execFileSync('git', ['-C', directory, 'commit', '-m', 'Queue fixture']);
+    await archiveSyncMain(['node', 'x-bookmark-sync', '--no-push', '--backlog-only'], {
+      threads: async (options) => {
+        assert.deepEqual(options?.onlyTweetIds, ids.slice(0, 10));
+        const inFlight = JSON.parse(readFileSync(statePath, 'utf8'));
+        assert.deepEqual(inFlight.pending.threads, [ids[10], ...ids.slice(0, 10)]);
+        rows[0].threadCapture = { status: 'complete', checkedAt: '', retryable: false,
+          parentsComplete: true, detailComplete: true, pagesFetched: 1 };
+        write(rows);
+        throw new HttpSafetyStopError('fixture stop', 'request budget reached');
+      },
+    });
+    const saved = JSON.parse(readFileSync(statePath, 'utf8'));
+    assert.deepEqual(saved.pending.threads, [ids[10], ...ids.slice(1, 10)]);
+    assert.ok(saved.pending.gaps.includes(ids[0])); assert.ok(saved.pending.media.includes(ids[0]));
+    assert.equal(process.exitCode, 2);
+  });
+});
+
+test('media batch pauses retire only completed bookmarks, not failures or unfinished assets', async () => {
+  await withArchive(async (directory, write) => {
+    write([record('done'), record('remaining')]);
+    const statePath = path.join(directory, 'logs/archive-sync-state.json');
+    mkdirSync(path.dirname(statePath));
+    writeFileSync(statePath, JSON.stringify({ nextBacklogStage: 'media', pending: { media: ['done', 'remaining'] } }));
+    execFileSync('git', ['-C', directory, 'add', '-A']); execFileSync('git', ['-C', directory, 'commit', '-m', 'Queue fixture']);
+    await archiveSyncMain(['node', 'x-bookmark-sync', '--no-push', '--backlog-only'], {
+      media: async () => ({ schemaVersion: 1, generatedAt: '', limit: 2, maxBytes: 10, processed: 1, downloaded: 1,
+        failed: 1, skippedTooLarge: 0, entries: [], completedIds: ['done'], stopReason: 'request budget reached' }),
+    });
+    const saved = JSON.parse(readFileSync(statePath, 'utf8'));
+    assert.deepEqual(saved.pending.media, ['remaining']);
+    assert.equal(saved.paused, 'request budget reached'); assert.equal(process.exitCode, 2);
+  });
+});
+
+test('a third-party 403 is audited and deferred without stopping unrelated saved work', async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    await withArchive(async (directory) => {
+      const statePath = path.join(directory, 'logs/archive-sync-state.json');
+      mkdirSync(path.dirname(statePath));
+      writeFileSync(statePath, JSON.stringify({ pending: { gaps: ['old'], media: ['old'] } }));
+      execFileSync('git', ['-C', directory, 'add', '-A']); execFileSync('git', ['-C', directory, 'commit', '-m', 'Queue fixture']);
+      globalThis.fetch = (async () => new Response('', { status: 403 })) as typeof fetch;
+      let mediaRan = false;
+      await archiveSyncMain(['node', 'x-bookmark-sync', '--no-push', '--backlog-only'], {
+        gaps: async () => {
+          const response = await controlledFetch('http://lnk.bio/', {}, { category: 'external' });
+          assert.equal(response.status, 403);
+          return { total: 1, quotedTweetsFilled: 0, textExpanded: 0, articlesEnriched: 0, bookmarkedAtRepaired: 0,
+            bookmarkedAtMissing: 0, failed: 1, failures: [{ tweetId: 'old', url: 'http://lnk.bio/', reason: 'HTTP 403' }], pendingIds: ['old'] };
+        },
+        media: async () => {
+          mediaRan = true;
+          return { schemaVersion: 1, generatedAt: '', limit: 1, maxBytes: 10, processed: 0, downloaded: 0, failed: 0, skippedTooLarge: 0,
+            entries: [], completedIds: ['old'] };
+        },
+      });
+      const summary = JSON.parse(readFileSync(path.join(directory, 'previews/latest-fetch-summary.json'), 'utf8'));
+      assert.equal(summary.paused, null); assert.equal(summary.audit.nonOk, 1); assert.equal(mediaRan, true);
+      assert.deepEqual(summary.pending.gaps, ['old']); assert.deepEqual(summary.pending.media, []);
+    });
+  } finally { globalThis.fetch = originalFetch; resetHttpSafetyForTests(); }
 });
 
 test('a folder guardrail removes already checkpointed assignments from the pending report', async () => {

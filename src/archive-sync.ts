@@ -6,7 +6,7 @@ import { execFileSync } from 'node:child_process';
 import { Command } from 'commander';
 import { dataDir, twitterBookmarksCachePath } from './paths.js';
 import { readJsonLines } from './fs.js';
-import { configureHttpSafety, isHttpSafetyStop, serverCooldownUntil } from './http-safety.js';
+import { configureHttpSafety, isAccountAccessFailure, isHttpSafetyStop, serverCooldownUntil } from './http-safety.js';
 import { syncBookmarksGraphQL, syncBookmarkFolders, syncThreads, syncGaps } from './graphql-bookmarks.js';
 import { fetchBookmarkMediaBatch, type MediaFetchEntry } from './bookmark-media.js';
 import { exportReadableBookmarkArchive } from './bookmark-folder-export.js';
@@ -26,6 +26,7 @@ interface AuditEntry {
   status?: number;
   ok?: boolean;
   errorName?: string;
+  url?: { origin?: string };
   responseHeaders?: Record<string, string>;
 }
 const backlogStages: Stage[] = ['gaps', 'media', 'folders', 'threads'];
@@ -125,6 +126,14 @@ export function overnightPolicy(entries: AuditEntry[], now: number, previous: { 
     runBudget: 80, hourlyBudget: 120, dailyBudget: 240, usedToday,
     availableRequests: reason ? 0 : Math.min(80, 240 - usedToday), reason,
     stopAt: now + ((6 - hour) * 3600 - part('minute') * 60 - part('second')) * 1000 - now % 1000 };
+}
+
+export function backlogPolicy(entries: AuditEntry[], now: number) {
+  const calendar = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Jamaica', year: 'numeric', month: '2-digit', day: '2-digit' });
+  const usedToday = entries.filter((entry) => Date.parse(entry.ts) <= now && calendar.format(Date.parse(entry.ts)) === calendar.format(now)).length;
+  return { minDelayMs: 10_000, rateLimitFloor: 200, runBudget: 80, hourlyBudget: 120, dailyBudget: 240, usedToday,
+    availableRequests: Math.max(0, Math.min(80, 240 - usedToday)),
+    reason: usedToday >= 240 ? 'Catch-up daily request allowance reached' : undefined };
 }
 
 export function acquireSyncLock(directory: string): () => void {
@@ -246,15 +255,16 @@ export async function archiveSyncMain(argv = process.argv, overrides: Partial<Ar
   const overnight = options.overnight ? overnightPolicy(previousAudit, Date.now(), {
     ...previousSummary, ...(unattendedStart ? { mode: 'overnight', startedAt: unattendedStart } : {}),
   }) : undefined;
-  const runLimit = overnight ? Math.min(options.requestBudget, overnight.availableRequests) : options.requestBudget;
-  const hourlyLimit = overnight ? Math.min(options.hourlyBudget, overnight.hourlyBudget) : options.hourlyBudget;
+  const catchUp = overnight ?? (options.backlogOnly ? backlogPolicy(previousAudit, Date.now()) : undefined);
+  const runLimit = catchUp ? Math.min(options.requestBudget, catchUp.availableRequests) : options.requestBudget;
+  const hourlyLimit = catchUp ? Math.min(options.hourlyBudget, catchUp.hourlyBudget) : options.hourlyBudget;
   const allowance = availableRequestBudget(previousAudit, Date.now(), runLimit, hourlyLimit);
   if (options.check) {
-    console.log(JSON.stringify({ directory, branch, availableRequests: allowance, clean: !git(directory, 'status', '--porcelain'), node: process.version, overnight }, null, 2));
+    console.log(JSON.stringify({ directory, branch, availableRequests: allowance, clean: !git(directory, 'status', '--porcelain'), node: process.version, overnight, catchUp }, null, 2));
     return;
   }
-  if (overnight && (overnight.reason || allowance === 0)) {
-    console.log(JSON.stringify({ mode: 'overnight', skipped: overnight.reason ?? 'Hourly request allowance reached', overnight }, null, 2));
+  if (catchUp && (catchUp.reason || allowance === 0)) {
+    console.log(JSON.stringify({ mode: options.overnight ? 'overnight' : 'backlog-only', skipped: catchUp.reason ?? 'Hourly request allowance reached', catchUp }, null, 2));
     process.exitCode = 2;
     return;
   }
@@ -285,9 +295,9 @@ export async function archiveSyncMain(argv = process.argv, overrides: Partial<Ar
     const previewDir = path.join(directory, 'previews');
     mkdirSync(previewDir, { recursive: true });
     saveJson(path.join(previewDir, 'pre-fetch-latest.json'), { generatedAt: startedAt, count: beforeIds.size, ids: [...beforeIds] });
-    configureHttpSafety({ auditHttp: true, auditHttpBody: false, minDelayMs: overnight?.minDelayMs ?? 3000, jitterMs: 750,
-      requestBudget: Math.max(1, allowance), maxRequestsPerHour: hourlyLimit, rateLimitFloor: overnight?.rateLimitFloor ?? 120,
-      stopAt: overnight?.stopAt, stopOnBlockedResponse: !!overnight });
+    configureHttpSafety({ auditHttp: true, auditHttpBody: false, minDelayMs: catchUp?.minDelayMs ?? 3000, jitterMs: 750,
+      requestBudget: Math.max(1, allowance), maxRequestsPerHour: hourlyLimit, rateLimitFloor: catchUp?.rateLimitFloor ?? 120,
+      stopAt: overnight?.stopAt, stopOnBlockedResponse: !!catchUp });
     const auth = { browser: options.browser, chromeProfileDirectory: options.chromeProfileDirectory, firefoxProfileDir: options.firefoxProfileDir };
     const stages: Record<string, unknown> = {};
     const persistState = (): void => saveJson(statePath, { startedAt, pending, timelineCursor, pendingConversations, nextBacklogStage, folderResumeAfterId, lastOvernightStartedAt });
@@ -303,7 +313,7 @@ export async function archiveSyncMain(argv = process.argv, overrides: Partial<Ar
           ? Object.fromEntries(Object.entries(result).filter(([key]) => key !== 'entries')) : result;
         const requests = freshAudit();
         if (requests.some((entry) => entry.status === 429)) paused = 'X returned HTTP 429';
-        else if (requests.some((entry) => entry.status === 401 || entry.status === 403)) paused = 'Authentication or access failure; inspect the HTTP audit';
+        else if (requests.some((entry) => isAccountAccessFailure(entry.status, entry.category, entry.url?.origin))) paused = 'Authentication or access failure; inspect the HTTP audit';
         else if (requests.length >= allowance) paused = 'request budget reached';
         console.log(`[${name}] saved`);
         return result;
@@ -377,6 +387,10 @@ export async function archiveSyncMain(argv = process.argv, overrides: Partial<Ar
     };
     const gapFailures: unknown[] = [];
     const processStage = async (stage: Exclude<Stage, 'folders'>, ids: string[], name: string): Promise<void> => {
+      // Persist fair ordering before a service can exhaust its allowance or fail midway.
+      const selected = new Set(ids);
+      pending[stage] = [...pending[stage].filter((id) => !selected.has(id)), ...pending[stage].filter((id) => selected.has(id))];
+      persistState();
       if (stage === 'threads') {
         // A guardrail can interrupt after saving thread pages, before the service returns.
         for (const downstream of ['gaps', 'media'] as Stage[]) pending[downstream] = [...new Set([...pending[downstream], ...ids])];
@@ -384,6 +398,11 @@ export async function archiveSyncMain(argv = process.argv, overrides: Partial<Ar
         const result = await run(name, () => services.threads({ ...auth, onlyTweetIds: ids, delayMs: 5000,
           onProgress: (p) => console.log(`[threads] ${p.done}/${p.total}, ${p.belowFilled} continuation chains`) }));
         if (result) completeStage('threads', result.completedIds ?? ids);
+        else {
+          const checkpointed = await readJsonLines<BookmarkRecord>(twitterBookmarksCachePath());
+          completeStage('threads', checkpointed.filter((record) => selected.has(record.id) &&
+            record.threadCapture?.retryable === false).map((record) => record.id));
+        }
       } else if (stage === 'gaps') {
         const result = await run(name, () => services.gaps({ ...auth, onlyTweetIds: ids, strictBookmarkIds: true, articleLimit: ids.length, articlesOnly: !!options.enrichOnly, delayMs: 5000,
           onProgress: (p) => console.log(`[gaps] ${p.done}/${p.total}, ${p.articlesEnriched} articles, ${p.failed} misses`) }));
@@ -397,8 +416,9 @@ export async function archiveSyncMain(argv = process.argv, overrides: Partial<Ar
       } else {
         const result = await run(name, () => services.media({ onlyTweetIds: ids, skipProfileImages: true, mediaQuality: 'large',
           onProgress: (p) => console.log(`[media] ${p.processed} processed, ${p.downloaded} downloaded, ${p.failed} failed`) }));
+        if (result?.completedIds) completeStage('media', result.completedIds.filter((id) => selected.has(id)));
+        else if (result && !result.stopReason && result.failed === 0) completeStage('media', ids);
         if (result?.stopReason) paused = result.stopReason;
-        else if (result && result.failed === 0) completeStage('media', ids);
       }
     };
     let foldersAttempted = false;
@@ -500,7 +520,7 @@ export async function archiveSyncMain(argv = process.argv, overrides: Partial<Ar
       startedAt, generatedAt: new Date().toISOString(), beforeCount: initial.length, afterCount: records.length,
       newCount: records.length - initial.length, batchCount: batch.length, paused: paused ?? null,
       pending, pendingConversations, conversations, focusFolder: options.focusFolder,
-      mode: options.overnight ? 'overnight' : options.enrichOnly ? 'url-enrichment' : options.backlogOnly ? 'backlog-only' : options.folderOnly ? 'folder-only' : 'sync', overnight,
+      mode: options.overnight ? 'overnight' : options.enrichOnly ? 'url-enrichment' : options.backlogOnly ? 'backlog-only' : options.folderOnly ? 'folder-only' : 'sync', overnight, catchUp,
       scopePending: scopedMode ? Object.fromEntries(Object.entries(pending).map(([stage, ids]) => [stage, ids.filter((id) => folderScope.has(id))])) : undefined,
       backlog: { before: backlogBefore, after: backlogCounts(pending) },
       conversationTargets: conversationTargets.map((record) => ({ tweetId: record.tweetId, url: record.url,

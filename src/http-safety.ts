@@ -123,6 +123,16 @@ export function isHttpSafetyStop(error: unknown): error is HttpSafetyStopError {
   return error instanceof HttpSafetyStopError;
 }
 
+export function isAccountAccessFailure(status: number | undefined, category?: string, url?: string): boolean {
+  if (status !== 401 && status !== 403) return false;
+  // Only a positively identified third-party request can be isolated from X authentication.
+  if (category !== 'external' || !url) return true;
+  try {
+    const hostname = new URL(url).hostname.toLowerCase();
+    return ['x.com', 'twitter.com', 'twimg.com', 't.co'].some((host) => hostname === host || hostname.endsWith(`.${host}`));
+  } catch { return true; }
+}
+
 export function httpSafetyAuditPath(): string | undefined {
   const config = getHttpSafetyConfig();
   return config.auditHttp ? config.auditLogPath : undefined;
@@ -245,7 +255,7 @@ class HttpSafetyController {
       response,
     });
 
-    if (this.config.stopOnBlockedResponse && [429, 401, 403].includes(response.status)) {
+    if (this.config.stopOnBlockedResponse && (response.status === 429 || isAccountAccessFailure(response.status, metadata.category, url))) {
       this.stopped = new HttpSafetyStopError(`Unattended fetch stopped on HTTP ${response.status}.`,
         response.status === 429 ? 'X returned HTTP 429' : 'Authentication or access failure');
       throw this.stopped;

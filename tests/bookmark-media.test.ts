@@ -5,6 +5,7 @@ import { rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fetchBookmarkMediaBatch } from '../src/bookmark-media.js';
+import { configureHttpSafety, resetHttpSafetyForTests } from '../src/http-safety.js';
 
 async function withMediaDataDir(records: any[], fn: () => Promise<void>): Promise<void> {
   const dir = await mkdtemp(path.join(tmpdir(), 'ft-media-test-'));
@@ -20,6 +21,48 @@ async function withMediaDataDir(records: any[], fn: () => Promise<void>): Promis
     rmSync(dir, { recursive: true, force: true });
   }
 }
+
+test('media completion excludes failed backoff entries and retains finished bookmarks on a budget pause', async () => {
+  const originalFetch = globalThis.fetch;
+  const records = ['done', 'remaining', 'failed', 'no-media'].map((id) => ({
+    id, tweetId: id, url: `https://x.com/test/status/${id}`, text: id, authorHandle: 'test', syncedAt: '',
+    ...(id === 'no-media' ? {} : { media: [`https://pbs.twimg.com/media/${id}.jpg`] }),
+  }));
+  try {
+    await withMediaDataDir(records, async () => {
+      await writeFile(path.join(process.env.FT_DATA_DIR!, 'media-manifest.json'), JSON.stringify({ entries: [{
+        bookmarkId: 'failed', tweetId: 'failed', sourceUrl: 'https://pbs.twimg.com/media/failed.jpg',
+        status: 'failed', reason: 'HTTP 404', fetchedAt: new Date().toISOString(),
+      }] }));
+      configureHttpSafety({ minDelayMs: 0, requestBudget: 2 });
+      globalThis.fetch = (async (_input, init) => new Response(init?.method === 'HEAD' ? null : Uint8Array.from([1]), {
+        headers: { 'content-length': '1', 'content-type': 'image/jpeg' },
+      })) as typeof fetch;
+      const manifest = await fetchBookmarkMediaBatch({ skipProfileImages: true });
+      assert.equal(manifest.stopReason, 'request budget reached');
+      assert.deepEqual(manifest.completedIds, ['done', 'no-media']);
+      assert.equal(manifest.downloaded, 1);
+    });
+  } finally { globalThis.fetch = originalFetch; resetHttpSafetyForTests(); }
+});
+
+test('denied external media stays failed and pending without retrying GET after a denied HEAD', async () => {
+  const previous = globalThis.fetch;
+  try {
+    await withMediaDataDir([{ id: 'blocked', tweetId: 'blocked', url: 'https://x.com/a/status/blocked', text: '',
+      linkedResources: [{ url: 'https://example.org/article', status: 'captured', attempts: 1, attemptedAt: '',
+        content: { title: 'Article', text: 'Body', images: ['https://example.org/image.jpg'] } }],
+    }], async () => {
+      const methods: string[] = [];
+      configureHttpSafety({ minDelayMs: 0, stopOnBlockedResponse: true });
+      globalThis.fetch = (async (_input, init) => { methods.push(init?.method ?? 'GET'); return new Response('', { status: 403 }); }) as typeof fetch;
+      const manifest = await fetchBookmarkMediaBatch({ skipProfileImages: true });
+      assert.equal(manifest.stopReason, undefined); assert.equal(manifest.failed, 1);
+      assert.deepEqual(manifest.completedIds, []); assert.deepEqual(methods, ['HEAD']);
+      assert.equal(manifest.entries[0].reason, 'HTTP 403');
+    });
+  } finally { globalThis.fetch = previous; resetHttpSafetyForTests(); }
+});
 
 test('external resource images and videos in quotes use safe redirect handling', async () => {
   const previous = globalThis.fetch;
@@ -803,6 +846,7 @@ test('fetchBookmarkMediaBatch aborts at boundary and writes completed entries to
       assert.equal(manifest.processed, 1);
       assert.equal(manifest.downloaded, 1);
       assert.deepEqual(fetchedUrls, [firstUrl]);
+      assert.deepEqual(manifest.completedIds, ['1']);
 
       const saved = JSON.parse(await readFile(path.join(process.env.FT_DATA_DIR!, 'media-manifest.json'), 'utf8'));
       assert.equal(saved.processed, 1);

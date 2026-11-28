@@ -9,6 +9,7 @@ import {
   HttpSafetyStopError,
   resetHttpSafetyForTests,
   serverCooldownUntil,
+  isAccountAccessFailure,
 } from '../src/http-safety.js';
 
 test('server cooldown parsing handles non-429 responses, HTTP dates and the later 429 reset', () => {
@@ -180,6 +181,38 @@ test('unattended response guard stops immediately on 429 and authentication fail
       await assert.rejects(() => controlledFetch('https://x.com/test'), (error) =>
         error instanceof HttpSafetyStopError && error.stopReason === (status === 429 ? 'X returned HTTP 429' : 'Authentication or access failure'));
       await assert.rejects(() => controlledFetch('https://x.com/test'), HttpSafetyStopError);
+      assert.equal(calls, 1);
+    }
+  } finally { globalThis.fetch = originalFetch; resetHttpSafetyForTests(); }
+});
+
+test('third-party access denials stay local, but X failures, all 429s and Retry-After still latch', async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    for (const status of [401, 403]) {
+      let calls = 0;
+      globalThis.fetch = (async () => { calls++; return new Response('', { status }); }) as typeof fetch;
+      configureHttpSafety({ minDelayMs: 0, stopOnBlockedResponse: true });
+      const response = await controlledFetch('http://lnk.bio/', {}, { category: 'external' });
+      assert.equal(response.status, status);
+      await controlledFetch('https://example.org/next', {}, { category: 'external' });
+      assert.equal(calls, 2);
+      for (const url of ['https://x.com/test', 'https://api.twitter.com/test', 'https://pbs.twimg.com/test', 'https://t.co/test']) {
+        assert.equal(isAccountAccessFailure(status, 'external', url), true);
+      }
+      assert.equal(isAccountAccessFailure(status, undefined, 'https://example.org'), true);
+      assert.equal(isAccountAccessFailure(status, 'external'), true);
+    }
+    for (const [status, url, headers] of [
+      [429, 'https://example.org', {}],
+      [403, 'https://x.com/test', {}],
+      [403, 'http://lnk.bio/', { 'retry-after': '120' }],
+    ] as const) {
+      let calls = 0;
+      globalThis.fetch = (async () => { calls++; return new Response('', { status, headers }); }) as typeof fetch;
+      configureHttpSafety({ minDelayMs: 0, stopOnBlockedResponse: true });
+      await assert.rejects(() => controlledFetch(url, {}, { category: 'external' }), HttpSafetyStopError);
+      await assert.rejects(() => controlledFetch('https://example.org/next', {}, { category: 'external' }), HttpSafetyStopError);
       assert.equal(calls, 1);
     }
   } finally { globalThis.fetch = originalFetch; resetHttpSafetyForTests(); }

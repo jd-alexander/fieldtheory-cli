@@ -34,6 +34,7 @@ export interface MediaFetchManifest {
   maxBytes: number;
   mediaQuality?: MediaQuality;
   stopReason?: string;
+  completedIds?: string[];
   processed: number;
   downloaded: number;
   skippedTooLarge: number;
@@ -323,7 +324,7 @@ function isCoveredEntry(entry: MediaFetchEntry, maxBytes: number, retryFailed: b
   return typeof entry.bytes === 'number' && !Number.isNaN(entry.bytes) && entry.bytes > maxBytes;
 }
 
-function buildCoveredAssetKeys(previous: MediaFetchManifest | null, maxBytes: number, retryFailed: boolean, nowMs: number): Set<string> {
+function buildCoveredAssetKeys(previous: Pick<MediaFetchManifest, 'entries'> | null, maxBytes: number, retryFailed: boolean, nowMs: number): Set<string> {
   return new Set(
     (previous?.entries ?? [])
       .filter((entry) => !entry.sourceUrl.includes('/profile_images/'))
@@ -332,7 +333,7 @@ function buildCoveredAssetKeys(previous: MediaFetchManifest | null, maxBytes: nu
   );
 }
 
-function buildCoveredProfileImageUrls(previous: MediaFetchManifest | null, maxBytes: number, retryFailed: boolean, nowMs: number): Set<string> {
+function buildCoveredProfileImageUrls(previous: Pick<MediaFetchManifest, 'entries'> | null, maxBytes: number, retryFailed: boolean, nowMs: number): Set<string> {
   return new Set(
     (previous?.entries ?? [])
       .filter((entry) => entry.sourceUrl.includes('/profile_images/'))
@@ -481,11 +482,15 @@ export async function fetchBookmarkMediaBatch(
           if (!target.externalResource) return controlledFetch(sourceUrl, { method }, {
             operation: method === 'HEAD' ? 'BookmarkMediaHead' : 'BookmarkMediaGet', category: 'media', tweetId });
           const result = await fetchFollowingRedirects(sourceUrl, { method, signal: AbortSignal.timeout(30_000),
-            metadata: { operation: method === 'HEAD' ? 'BookmarkMediaHead' : 'BookmarkMediaGet', category: 'media', tweetId } });
+            metadata: { operation: method === 'HEAD' ? 'BookmarkMediaHead' : 'BookmarkMediaGet', category: 'external', tweetId } });
           if (!result) throw new Error('unsafe external media URL');
           return result.response;
         };
         const head = await fetchMedia('HEAD');
+        if (target.externalResource && (head.status === 401 || head.status === 403)) {
+          await head.body?.cancel();
+          throw new Error(`HTTP ${head.status}`);
+        }
         const contentLengthHeader = head.headers.get('content-length');
         const contentType = head.headers.get('content-type') ?? undefined;
         const declaredBytes = contentLengthHeader ? Number(contentLengthHeader) : undefined;
@@ -656,6 +661,14 @@ export async function fetchBookmarkMediaBatch(
   }
 
   const manifestLimit = Number.isFinite(limit) ? limit : candidates.length;
+  // Failed/backed-off assets are not completion; keep them pending while retiring other bookmarks.
+  const completedManifest = { entries: [...entriesByKey.values()].filter((entry) => entry.status !== 'failed') };
+  const completedAssetKeys = buildCoveredAssetKeys(completedManifest, maxBytes, false, nowMs);
+  const completedProfileImages = buildCoveredProfileImageUrls(completedManifest, maxBytes, false, nowMs);
+  const completedIds = bookmarks.filter((bookmark) => !onlyTweetIds.size || onlyTweetIds.has(bookmark.id) || onlyTweetIds.has(bookmark.tweetId))
+    .filter((bookmark) => !folderNames.length || (bookmark.folderNames ?? []).some((name) => folderNames.includes(name.trim().toLowerCase())))
+    .filter((bookmark) => !hasPendingMediaTarget(bookmark, completedAssetKeys, completedProfileImages, skipProfileImages, mediaQuality))
+    .map((bookmark) => bookmark.id);
   const manifest: MediaFetchManifest = {
     schemaVersion: 1,
     generatedAt: new Date().toISOString(),
@@ -663,6 +676,7 @@ export async function fetchBookmarkMediaBatch(
     maxBytes,
     mediaQuality,
     stopReason,
+    completedIds,
     processed,
     downloaded,
     skippedTooLarge,

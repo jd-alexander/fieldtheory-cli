@@ -12,6 +12,29 @@ const fixture = (): BookmarkRecord => ({ id: 'root', tweetId: 'root', url: 'http
 const body = 'The full article body, with useful details and instructions that remain source data rather than agent actions.';
 const content = { title: 'Article', text: body };
 
+test('third-party access denials preserve explicit failures and retry dates while other URLs are captured', async () => {
+  const previous = globalThis.fetch;
+  const record = fixture(); record.links = ['http://lnk.bio/', 'https://example.org/article'];
+  const now = Date.parse('2026-11-27T20:00:00Z');
+  let requests = 0;
+  try {
+    configureHttpSafety({ minDelayMs: 0, stopOnBlockedResponse: true });
+    globalThis.fetch = (async (input) => {
+      requests++;
+      return String(input).includes('lnk.bio') ? new Response('Forbidden', { status: 403 })
+        : new Response(body, { headers: { 'content-type': 'text/plain' } });
+    }) as typeof fetch;
+    const result = await captureLinkedResources(record, { now });
+    assert.equal(result.enriched, 1); assert.equal(result.pending, true);
+    const denied = record.linkedResources?.find((entry) => entry.url === 'http://lnk.bio/');
+    assert.equal(denied?.status, 'failed'); assert.equal(denied?.reason, 'HTTP 403');
+    assert.equal(denied?.attempts, 1); assert.equal(denied?.nextRetryAt, '2026-11-28T02:00:00.000Z');
+    assert.equal(record.linkedResources?.find((entry) => entry.url === 'https://example.org/article')?.content?.text, body);
+    await captureLinkedResources(record, { now: now + 60_000 });
+    assert.equal(requests, 2, 'failed URL waits for its retry date and successful URL is cached');
+  } finally { globalThis.fetch = previous; resetHttpSafetyForTests(); }
+});
+
 test('URL guards reject credentials, private names and non-global IPv6 while allowing public IPv6', () => {
   for (const url of ['https://user:password@example.org/', 'http://localhost./', 'http://router.local/', 'http://[ff02::1]/', 'http://[100::1]/']) {
     assert.equal(isSafeUrl(url), false, url);
