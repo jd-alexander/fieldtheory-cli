@@ -62,6 +62,44 @@ export function recentFolderBookmarks(records: BookmarkRecord[], name: string, o
   }).slice(0, limit);
 }
 
+export function selectEnrichmentBatch(ids: string[], priorityIds: Set<string>, limit = 10): string[] {
+  if (!Number.isSafeInteger(limit) || limit < 1) throw new Error('Batch size must be a positive integer.');
+  const unique = [...new Set(ids)];
+  if (!priorityIds.size) return unique.slice(0, limit);
+  const priority = unique.filter((id) => priorityIds.has(id));
+  const other = unique.filter((id) => !priorityIds.has(id));
+  const priorityCount = Math.min(priority.length, limit - Math.min(other.length, Math.floor(limit * 0.4)));
+  const selectedPriority = priority.slice(0, priorityCount);
+  const selectedOther = other.slice(0, limit - priorityCount);
+  const selected: string[] = [];
+  // Interleave selected IDs while preserving each group's queue order.
+  while (selectedPriority.length || selectedOther.length) {
+    for (const preferPriority of [true, false, true, false, true]) {
+      const next = preferPriority ? selectedPriority.shift() ?? selectedOther.shift() : selectedOther.shift() ?? selectedPriority.shift();
+      if (next !== undefined) selected.push(next);
+    }
+  }
+  return selected;
+}
+
+function readPriorityFolders(directory: string): string[] {
+  const preferences = jsonFile<unknown>(path.join(directory, 'archive-sync-preferences.json'), {});
+  if (!preferences || typeof preferences !== 'object' || Array.isArray(preferences)) {
+    throw new Error('archive-sync-preferences.json must contain an object.');
+  }
+  const folders = (preferences as { priorityFolders?: unknown }).priorityFolders;
+  if (folders === undefined) return [];
+  if (!Array.isArray(folders) || folders.some((name) => typeof name !== 'string' || !name.trim())) {
+    throw new Error('archive-sync-preferences.json priorityFolders must be an array of nonempty folder names.');
+  }
+  return [...new Map((folders as string[]).map((name) => [name.trim().toLowerCase(), name.trim()])).values()];
+}
+
+function priorityRecordIds(records: BookmarkRecord[], folders: string[]): Set<string> {
+  const names = new Set(folders.map((name) => name.toLowerCase()));
+  return new Set(records.filter((record) => record.folderNames?.some((name) => names.has(name.toLowerCase()))).map((record) => record.id));
+}
+
 function jsonFile<T>(file: string, fallback: T): T {
   if (!existsSync(file)) return fallback;
   return JSON.parse(readFileSync(file, 'utf8')) as T;
@@ -247,6 +285,7 @@ export async function archiveSyncMain(argv = process.argv, overrides: Partial<Ar
   const branch = git(directory, 'branch', '--show-current');
   if (!branch) throw new Error('Check out an archive branch before syncing.');
   if (options.push) git(directory, 'remote', 'get-url', 'origin');
+  let priorityFolders = readPriorityFolders(directory);
   const logs = path.join(directory, 'logs');
   const previousAudit = auditEntries(logs);
   const previousSummary = jsonFile<{ mode?: string; startedAt?: string; paused?: string }>(path.join(directory, 'previews/latest-fetch-summary.json'), {});
@@ -260,7 +299,8 @@ export async function archiveSyncMain(argv = process.argv, overrides: Partial<Ar
   const hourlyLimit = catchUp ? Math.min(options.hourlyBudget, catchUp.hourlyBudget) : options.hourlyBudget;
   const allowance = availableRequestBudget(previousAudit, Date.now(), runLimit, hourlyLimit);
   if (options.check) {
-    console.log(JSON.stringify({ directory, branch, availableRequests: allowance, clean: !git(directory, 'status', '--porcelain'), node: process.version, overnight, catchUp }, null, 2));
+    console.log(JSON.stringify({ directory, branch, availableRequests: allowance, clean: !git(directory, 'status', '--porcelain'), node: process.version,
+      priorityFolders, enrichmentBatch: { size: 10, prioritySlots: 6, otherSlots: 4 }, overnight, catchUp }, null, 2));
     return;
   }
   if (catchUp && (catchUp.reason || allowance === 0)) {
@@ -275,6 +315,7 @@ export async function archiveSyncMain(argv = process.argv, overrides: Partial<Ar
       git(directory, 'fetch', 'origin');
       git(directory, 'merge', '--ff-only', `origin/${branch}`);
     }
+    priorityFolders = readPriorityFolders(directory);
     const initial = await readJsonLines<BookmarkRecord>(twitterBookmarksCachePath());
     const enrichmentTarget = options.enrichOnly ? initial.find((record) => record.id === options.enrichOnly || record.tweetId === options.enrichOnly) : undefined;
     if (options.enrichOnly && !enrichmentTarget) throw new Error(`Saved bookmark not found: ${options.enrichOnly}`);
@@ -347,6 +388,9 @@ export async function archiveSyncMain(argv = process.argv, overrides: Partial<Ar
     const focused = options.focusFolder ? recentFolderBookmarks(captured, options.focusFolder, focusedSnapshot?.orderedRecordIds ?? []) : [];
     const folderScope = enrichmentTarget ? new Set([enrichmentTarget.id]) : new Set(captured.filter((record) => record.folderNames?.some((name) => name.toLowerCase() === options.focusFolder?.toLowerCase())).map((record) => record.id));
     const scopedMode = options.folderOnly || options.enrichOnly;
+    let preferredIds = priorityRecordIds(captured, priorityFolders);
+    const useFolderPriority = priorityFolders.length > 0 && !options.focusFolder && !options.enrichOnly;
+    const selectBatch = (ids: string[]): string[] => useFolderPriority ? selectEnrichmentBatch(ids, preferredIds) : ids.slice(0, 10);
     const resumableIds = options.enrichOnly ? [] : captured.filter((record) => record.threadCapture?.retryable && (!scopedMode || folderScope.has(record.id))).map((record) => record.id);
     const backfillIds = options.backlogOnly || scopedMode || backlogBefore.uniqueBookmarks ? []
       : selectThreadBackfill(captured, new Set([...pending.threads, ...focused.map((record) => record.id)]), options.threadBackfill);
@@ -446,7 +490,8 @@ export async function archiveSyncMain(argv = process.argv, overrides: Partial<Ar
         const stage = backlogStages[(backlogStages.indexOf(nextBacklogStage) + offset) % backlogStages.length];
         if (stage === 'folders' && foldersAttempted) continue;
         const savedIds = new Set(saved.pending?.[stage] ?? []);
-        const ids = pending[stage].filter((id) => !backlogAttempted[stage].has(id) && (options.backlogOnly || savedIds.has(id))).slice(0, 10);
+        const candidates = pending[stage].filter((id) => !backlogAttempted[stage].has(id) && (options.backlogOnly || savedIds.has(id)));
+        const ids = stage === 'folders' ? candidates.slice(0, 10) : selectBatch(candidates);
         if (!ids.length) continue;
         ids.forEach((id) => backlogAttempted[stage].add(id));
         // Rotate before the request: a budget pause must not starve the next stage next run.
@@ -468,12 +513,13 @@ export async function archiveSyncMain(argv = process.argv, overrides: Partial<Ar
     const enrich = async (): Promise<void> => {
       while (!paused) {
         const queued = new Set([...pending.threads, ...pending.gaps, ...pending.media]);
-        const ids = [...new Set([...priorityIds.filter((id) => queued.has(id)), ...pending.media, ...pending.gaps, ...pending.threads])]
-          .filter((id) => !attempted.has(id) && (!scopedMode || folderScope.has(id))).slice(0, 10);
+        const ids = selectBatch([...new Set([...priorityIds.filter((id) => queued.has(id)), ...pending.media, ...pending.gaps, ...pending.threads])]
+          .filter((id) => !attempted.has(id) && (!scopedMode || folderScope.has(id))));
         if (!ids.length) break;
         ids.forEach((id) => attempted.add(id));
         chunk++;
-        const selected = (stage: Stage): string[] => pending[stage].filter((id) => ids.includes(id));
+        const selected = (stage: Stage): string[] => useFolderPriority
+          ? ids.filter((id) => pending[stage].includes(id)) : pending[stage].filter((id) => ids.includes(id));
         const threadIds = selected('threads');
         if (threadIds.length && !options.enrichOnly) {
           await processStage('threads', threadIds, `threads-${chunk}`);
@@ -498,6 +544,7 @@ export async function archiveSyncMain(argv = process.argv, overrides: Partial<Ar
     for (const stage of ['threads', 'gaps', 'media'] as Stage[]) pending[stage] = [...new Set([...pending[stage], ...folderOnlyIds])];
     if (folderOnlyIds.length) {
       persistState();
+      preferredIds = priorityRecordIds(records, priorityFolders);
       if (!options.backlogOnly) await enrich();
     }
     const finalRecords = folderOnlyIds.length ? await readJsonLines<BookmarkRecord>(twitterBookmarksCachePath()) : records;
@@ -516,11 +563,15 @@ export async function archiveSyncMain(argv = process.argv, overrides: Partial<Ar
       const value = entry.responseHeaders?.['x-rate-limit-remaining'];
       return value != null && Number.isFinite(Number(value)) ? [Number(value)] : [];
     });
+    const finalPriorityIds = priorityRecordIds(finalRecords, priorityFolders);
     const summary = {
       startedAt, generatedAt: new Date().toISOString(), beforeCount: initial.length, afterCount: records.length,
       newCount: records.length - initial.length, batchCount: batch.length, paused: paused ?? null,
       pending, pendingConversations, conversations, focusFolder: options.focusFolder,
       mode: options.overnight ? 'overnight' : options.enrichOnly ? 'url-enrichment' : options.backlogOnly ? 'backlog-only' : options.folderOnly ? 'folder-only' : 'sync', overnight, catchUp,
+      priorityFolders, enrichmentBatch: { size: 10, prioritySlots: 6, otherSlots: 4 },
+      priorityPending: backlogCounts(Object.fromEntries(backlogStages.map((stage) => [stage,
+        pending[stage].filter((id) => finalPriorityIds.has(id))])) as Pending),
       scopePending: scopedMode ? Object.fromEntries(Object.entries(pending).map(([stage, ids]) => [stage, ids.filter((id) => folderScope.has(id))])) : undefined,
       backlog: { before: backlogBefore, after: backlogCounts(pending) },
       conversationTargets: conversationTargets.map((record) => ({ tweetId: record.tweetId, url: record.url,

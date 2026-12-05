@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'nod
 import { execFileSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
-import { acquireSyncLock, archiveSyncMain, availableRequestBudget, backlogCounts, backlogPolicy, overnightPolicy, recentFolderBookmarks, renderBatchPreview } from '../src/archive-sync.js';
+import { acquireSyncLock, archiveSyncMain, availableRequestBudget, backlogCounts, backlogPolicy, overnightPolicy, recentFolderBookmarks, renderBatchPreview, selectEnrichmentBatch } from '../src/archive-sync.js';
 import { controlledFetch, HttpSafetyStopError, resetHttpSafetyForTests } from '../src/http-safety.js';
 import { selectThreadBackfill, threadCoverageReport, threadCoverageLabel } from '../src/thread-coverage.js';
 import type { BookmarkRecord } from '../src/types.js';
@@ -383,9 +383,10 @@ test('focused conversations run before old backlog and include newly discovered 
 
 test('folder-only fetch refreshes the folder without global feed, backlog or unrelated conversations', async () => {
   await withArchive(async (directory, write) => {
-    const old = { ...record('old'), threadCapture: { status: 'partial' as const, checkedAt: '', retryable: true,
+    const old = { ...record('old'), folderIds: ['asa'], folderNames: ['Apple Search Ads'], threadCapture: { status: 'partial' as const, checkedAt: '', retryable: true,
       parentsComplete: true, detailComplete: false, pagesFetched: 3 } };
     write([old]);
+    writeFileSync(path.join(directory, 'archive-sync-preferences.json'), JSON.stringify({ priorityFolders: ['Apple Search Ads'] }));
     mkdirSync(path.join(directory, 'logs'));
     const pending = { threads: ['old'], gaps: ['old'], media: ['old'], folders: ['old'] };
     writeFileSync(path.join(directory, 'logs/archive-sync-state.json'), JSON.stringify({ pending,
@@ -551,6 +552,110 @@ test('backlog counts deduplicate bookmarks shared by multiple stage queues', () 
   });
 });
 
+test('persistent priority interleaves six preferred and four other IDs without duplicating work', () => {
+  const priority = Array.from({ length: 10 }, (_, i) => `priority-${i}`);
+  const other = Array.from({ length: 10 }, (_, i) => `other-${i}`);
+  const candidates = [...other, ...priority, ...priority];
+  const selected = selectEnrichmentBatch(candidates, new Set(priority));
+  assert.deepEqual(selected, [priority[0], other[0], priority[1], other[1], priority[2],
+    priority[3], other[2], priority[4], other[3], priority[5]]);
+  assert.equal(new Set(selected).size, 10);
+  assert.deepEqual(selectEnrichmentBatch(candidates, new Set()), other);
+  const remaining = candidates.filter((id) => !selected.includes(id));
+  const next = selectEnrichmentBatch(remaining, new Set(priority));
+  assert.deepEqual(next.filter((id) => id.startsWith('priority')), priority.slice(6));
+  assert.deepEqual(next.filter((id) => id.startsWith('other')), other.slice(4));
+});
+
+test('priority batches fill spare capacity when either group has little or no work', () => {
+  const priority = Array.from({ length: 12 }, (_, i) => `priority-${i}`);
+  const other = Array.from({ length: 12 }, (_, i) => `other-${i}`);
+  const preferred = new Set(priority);
+  assert.deepEqual(selectEnrichmentBatch(priority, preferred), priority.slice(0, 10));
+  assert.deepEqual(selectEnrichmentBatch(other, preferred), other.slice(0, 10));
+  const sparsePriority = selectEnrichmentBatch([...other, priority[0]], preferred);
+  assert.equal(sparsePriority.length, 10); assert.equal(sparsePriority[0], priority[0]);
+  assert.deepEqual(sparsePriority.slice(1), other.slice(0, 9));
+  const sparseOther = selectEnrichmentBatch([...priority, other[0]], preferred);
+  assert.equal(sparseOther.length, 10); assert.equal(sparseOther[1], other[0]);
+  assert.equal(sparseOther.filter((id) => preferred.has(id)).length, 9);
+  assert.deepEqual(selectEnrichmentBatch([], preferred), []);
+  assert.throws(() => selectEnrichmentBatch(other, preferred, 0), /positive integer/);
+});
+
+test('priority preferences are reported locally and invalid names fail before fetching', async () => {
+  await withArchive(async (directory) => {
+    const file = path.join(directory, 'archive-sync-preferences.json');
+    writeFileSync(file, JSON.stringify({ priorityFolders: [' Apple Search Ads ', 'apple search ads', 'SEO'] }));
+    const before = readFileSync(file, 'utf8');
+    const unexpected = async (): Promise<never> => { throw new Error('Check must not fetch'); };
+    await archiveSyncMain(['node', 'x-bookmark-sync', '--no-push', '--check'], {
+      timeline: unexpected, threads: unexpected, gaps: unexpected, media: unexpected, folders: unexpected, conversation: unexpected,
+    });
+    assert.equal(readFileSync(file, 'utf8'), before);
+    for (const invalid of [null, [], { priorityFolders: null }, { priorityFolders: 'Apple Search Ads' }, { priorityFolders: [''] }, { priorityFolders: [3] }]) {
+      writeFileSync(file, JSON.stringify(invalid));
+      await assert.rejects(archiveSyncMain(['node', 'x-bookmark-sync', '--no-push', '--check']), /archive-sync-preferences/);
+    }
+  });
+});
+
+test('saved backlog uses the persistent priority on every batch without seeding or losing fair rotation', async () => {
+  await withArchive(async (directory, write) => {
+    const preferred = Array.from({ length: 10 }, (_, i) => ({ ...record(`p${i}`), folderNames: ['APPLE SEARCH ADS'] }));
+    const other = Array.from({ length: 10 }, (_, i) => ({ ...record(`o${i}`), folderNames: ['SEO'] }));
+    write([...other, ...preferred]);
+    writeFileSync(path.join(directory, 'archive-sync-preferences.json'), JSON.stringify({ priorityFolders: ['Apple Search Ads'] }));
+    const statePath = path.join(directory, 'logs/archive-sync-state.json');
+    mkdirSync(path.dirname(statePath));
+    const ids = [...other, ...preferred].map((r) => r.id);
+    writeFileSync(statePath, JSON.stringify({ nextBacklogStage: 'threads', timelineCursor: 'saved-head',
+      folderResumeAfterId: 'saved-folder', lastOvernightStartedAt: '2026-12-05T09:56:54Z', pending: { threads: ids } }));
+    execFileSync('git', ['-C', directory, 'add', '-A']); execFileSync('git', ['-C', directory, 'commit', '-m', 'Priority fixture']);
+    const expected = ['p0', 'o0', 'p1', 'o1', 'p2', 'p3', 'o2', 'p4', 'o3', 'p5'];
+    const unexpected = async (): Promise<never> => { throw new Error('No new head, folders, historical work or conversations'); };
+    await archiveSyncMain(['node', 'x-bookmark-sync', '--no-push', '--backlog-only'], {
+      timeline: unexpected, folders: unexpected, gaps: unexpected, media: unexpected, conversation: unexpected,
+      threads: async (options) => {
+        assert.deepEqual(options?.onlyTweetIds, expected);
+        const inFlight = JSON.parse(readFileSync(statePath, 'utf8'));
+        assert.deepEqual(inFlight.pending.threads, [...ids.filter((id) => !expected.includes(id)), ...ids.filter((id) => expected.includes(id))]);
+        throw new HttpSafetyStopError('fixture stop', 'request budget reached');
+      },
+    });
+    const saved = JSON.parse(readFileSync(statePath, 'utf8'));
+    assert.equal(saved.pending.threads.length, 20); assert.equal(saved.nextBacklogStage, 'gaps');
+    assert.equal(saved.timelineCursor, 'saved-head'); assert.equal(saved.folderResumeAfterId, 'saved-folder');
+    assert.equal(saved.lastOvernightStartedAt, '2026-12-05T09:56:54Z');
+    const summary = JSON.parse(readFileSync(path.join(directory, 'previews/latest-fetch-summary.json'), 'utf8'));
+    assert.deepEqual(summary.priorityFolders, ['Apple Search Ads']);
+    assert.deepEqual(summary.enrichmentBatch, { size: 10, prioritySlots: 6, otherSlots: 4 });
+    assert.equal(summary.priorityPending.uniqueBookmarks, 10);
+    assert.deepEqual(summary.threadBackfillIds, []); assert.equal(summary.newCount, 0);
+  });
+});
+
+test('ordinary fresh enrichment also honors the persistent six/four priority share', async () => {
+  await withArchive(async (directory, write) => {
+    writeFileSync(path.join(directory, 'archive-sync-preferences.json'), JSON.stringify({ priorityFolders: ['Apple Search Ads'] }));
+    execFileSync('git', ['-C', directory, 'add', '-A']); execFileSync('git', ['-C', directory, 'commit', '-m', 'Priority fixture']);
+    const preferred = Array.from({ length: 10 }, (_, i) => ({ ...record(`p${i}`), folderNames: ['Apple Search Ads'] }));
+    const other = Array.from({ length: 10 }, (_, i) => ({ ...record(`o${i}`), folderNames: ['SEO'] }));
+    await archiveSyncMain(['node', 'x-bookmark-sync', '--no-push', '--thread-backfill', '0'], {
+      timeline: async () => {
+        write([...other, ...preferred, record('old')]);
+        return { added: 20, totalBookmarks: 21, pages: 1, bookmarkedAtRepaired: 0, bookmarkedAtMissing: 0,
+          stopReason: 'caught up to newest stored bookmark', cachePath: '', statePath: '' };
+      },
+      threads: async (options) => {
+        assert.deepEqual(options?.onlyTweetIds, ['p0', 'o0', 'p1', 'o1', 'p2', 'p3', 'o2', 'p4', 'o3', 'p5']);
+        throw new HttpSafetyStopError('fixture stop', 'request budget reached');
+      },
+    });
+    assert.equal(process.exitCode, 2);
+  });
+});
+
 test('backlog-only skips head and historical checks, drains stages and preserves downstream work from thread discovery', async () => {
   await withArchive(async (directory, write) => {
     const statePath = path.join(directory, 'logs/archive-sync-state.json');
@@ -669,7 +774,10 @@ test('ordinary sync services saved work before fresh threads and does not grow h
 });
 
 test('empty backlog-only never expands the full archive or fetches a folder inventory', async () => {
-  await withArchive(async (directory) => {
+  await withArchive(async (directory, write) => {
+    write([{ ...record('old'), folderNames: ['Apple Search Ads'] }]);
+    writeFileSync(path.join(directory, 'archive-sync-preferences.json'), JSON.stringify({ priorityFolders: ['Apple Search Ads'] }));
+    execFileSync('git', ['-C', directory, 'add', '-A']); execFileSync('git', ['-C', directory, 'commit', '-m', 'Empty priority backlog']);
     const unexpected = async (): Promise<never> => { throw new Error('No requests for an empty saved backlog'); };
     await archiveSyncMain(['node', 'x-bookmark-sync', '--no-push', '--backlog-only'], {
       timeline: unexpected, threads: unexpected, gaps: unexpected, media: unexpected, folders: unexpected, conversation: unexpected,

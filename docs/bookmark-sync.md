@@ -26,6 +26,22 @@ Do not overwrite an existing command or skill without inspecting it. Keep `~/.lo
 
 ## Options And Results
 
+### Persistent Folder Priority
+
+The archive can keep a standing enrichment preference in `archive-sync-preferences.json` at its root:
+
+```json
+{
+  "priorityFolders": ["Apple Search Ads"]
+}
+```
+
+Ordinary syncs and saved-queue catch-up (including overnight) use this setting on every enrichment batch, not just on the first run after manually reordering a queue. When both groups have enough queued work, a ten-bookmark batch selects **six priority-folder records and four other records**, interleaved while preserving each group's queue order. Spare capacity goes to the other group. Interrupted/completed IDs retain the existing durable rotation and checkpoint behavior. This is a bookmark-selection share, not a guaranteed split of requests or completions; individual threads and media need different numbers of requests.
+
+Explicit `--focus-folder`, `--folder-only` and `--enrich-only` commands retain their requested scope and ordering. Priority does not fetch another folder, seed historical work or expand the saved queues. Folder discovery/reconciliation continues through the existing pathways. An empty/missing preference leaves previous selection unchanged. Names are case-insensitive; invalid settings fail before fetching. The local `--check` output reports the configuration, and run summaries include `priorityFolders`, `enrichmentBatch` and distinct/per-stage `priorityPending` counts. Commit the preference file to retain it across machines.
+
+The installed three overnight slots can already use **3 x 80 = 240 requests/day**, the full existing daily allowance. Extra scheduled slots do not increase that allowance and must not be used to bypass it. Keep the existing schedule unless logs show routinely missed or unusable slots; adjust work selection before adding runs.
+
 ```bash
 x-bookmark-sync --check       # Local prerequisites and remaining request allowance
 x-bookmark-sync --no-push     # Fetch and export, leaving changes uncommitted
